@@ -35,24 +35,23 @@ When enabled:
    <UE_ROOT>/Engine/Build/BatchFiles/RunUAT.bat BuildCookRun -project=<PATH>/MultiplayerGame/MultiplayerGame.uproject -noP4 -server -noclient -serverplatform=Linux -serverconfig=Development -build -cook -stage -pak -archive -archivedirectory=<PATH>/Packaged
    ```
 
-2. Build the image from the repository root with the included `Dockerfile`, push it to your registry, and create an app version with port `7777`, protocol `UDP`, named `gameport`:
+2. Build the image from the repository root with the included `Dockerfile`:
 
    ```shell
-   docker build --platform linux/amd64 -t <REGISTRY>/<IMAGE>:<TAG> .
-   docker push <REGISTRY>/<IMAGE>:<TAG>
+   docker build --platform linux/amd64 -t unreal-topdown:local .
    ```
 
-3. In the Edgegap dashboard, create a matchmaker from `matchmaker-config.json`. Change `application.name` and `application.version` to your app and version first. The profile `casual`:
+3. Set up Edgegap with the API (next section): one script pushes the image, creates the app version (port `7777`, protocol `UDP`, named `gameport`) and creates and starts the matchmaker from `matchmaker-config.json`. Its profile `casual`:
 
    - matches 2 to 4 players whose ping to a common beacon is under 150 ms and within 100 ms of each other;
    - after 10 seconds of waiting, also accepts a single player and pings up to 250 ms;
-   - cancels a ticket after 20 seconds without a match; press **Find Match** again.
+   - cancels a ticket after 30 seconds without a match; press **Find Match** again.
 
-   **Playing alone:** with this profile, a player who queues alone is matched alone after the 10-second expansion (`min_team_size` drops to 1) and gets a server of their own, provided their ping to at least one beacon is under 250 ms. Otherwise the ticket expires after 20 seconds.
+   **Playing alone:** with this profile, a player who queues alone is matched alone after the 10-second expansion (`min_team_size` drops to 1) and gets a server of their own, provided their ping to at least one beacon is under 250 ms. Otherwise the ticket expires after 30 seconds.
 
    The client sends latencies because the profile has a `latencies` rule. If you remove that rule, set `bSendBeaconLatencies=False` in `DefaultGame.ini`, or the matchmaker rejects the tickets.
 
-4. Turn matchmaking on and point the game at your matchmaker in `MultiplayerGame/Config/DefaultGame.ini`. Replace `YOUR_MATCHMAKER_URL` and `YOUR_MATCHMAKER_AUTH_TOKEN` with the URL and auth token shown on the matchmaker's dashboard page:
+4. Turn matchmaking on and point the game at your matchmaker in `MultiplayerGame/Config/DefaultGame.ini`. Replace `YOUR_MATCHMAKER_URL` and `YOUR_MATCHMAKER_AUTH_TOKEN` with the URL and token the setup script prints:
 
    ```ini
    [/Script/MultiplayerGame.EdgegapMatchmakerSubsystem]
@@ -66,6 +65,60 @@ When enabled:
    The matchmaker auth token only lets clients create and read tickets; it gives no access to your Edgegap account, so it is safe to ship in game clients. Never put your Edgegap API token in the game.
 
 5. Launch two clients and press **Find Match** in both within 10 seconds. They join the same server.
+
+### Set up with the API
+
+`scripts/edgegap-setup.sh` (bash, needs `curl` and `jq`) or `scripts/edgegap-setup.ps1` (PowerShell) does the whole Edgegap side in one run with your [API token](https://app.edgegap.com/user-settings?tab=tokens):
+
+1. creates your Container Registry if needed and pushes the image with short-lived credentials, deleted right after the push;
+2. creates the app `unreal-topdown` and a version named after the UTC time (`YYYYMMDD-HHMM`): port **7777 UDP** named `gameport`, 1 vCPU / 2 GB, the Edgegap registry, plus the EOS Voice variables below when they are set in your environment;
+3. creates a free matchmaker from `matchmaker-config.json` with that app version on the `casual` profile, starts it, and prints its URL and token.
+
+```bash
+export EDGEGAP_API_TOKEN="token <your API token>"
+./scripts/edgegap-setup.sh --image unreal-topdown:local
+```
+
+```powershell
+$env:EDGEGAP_API_TOKEN = "token <your API token>"
+./scripts/edgegap-setup.ps1 -Image unreal-topdown:local
+```
+
+Put the printed URL and token in `MultiplayerGame/Config/UserGame.ini` (Setup step 4). Run the script again to reuse the matchmaker (named `unreal-topdown`, `--name` to change) and start it again: free matchmakers run 3 hours. `--only registry` pushes a new build without touching the matchmaker, and `--delete` stops and deletes the matchmaker. With EOS Voice, also export `EOS_VOICE_CLIENT_ID` and `EOS_VOICE_CLIENT_SECRET` (stored as a hidden variable), and optionally `EOS_VOICE_DEPLOYMENT_ID` and `EOS_VOICE_GAME_CLIENT_ID`, before you run it.
+
+<details>
+<summary>The same calls with curl</summary>
+
+```bash
+API=https://api.edgegap.com; AUTH="authorization: $EDGEGAP_API_TOKEN"; TAG=$(date -u +%Y%m%d-%H%M)
+
+# Registry and short-lived push credentials (fields: id, username, secret).
+curl -s -X POST $API/v3/container-registry -H "$AUTH"                     # returns your registry project
+curl -s -X POST $API/v3/container-registry/short-lived-credentials -H "$AUTH" \
+  -H 'content-type: application/json' -d '{"label":"unreal-topdown-setup"}'
+printf '%s' "<secret>" | docker login registry.edgegap.com --username "<username>" --password-stdin
+docker tag unreal-topdown:local registry.edgegap.com/<registry project>/unreal-topdown:$TAG
+docker push registry.edgegap.com/<registry project>/unreal-topdown:$TAG
+curl -s -X DELETE $API/v3/container-registry/short-lived-credentials/<id> -H "$AUTH"
+
+# App and version.
+curl -s -X POST $API/v1/app -H "$AUTH" -H 'content-type: application/json' -d '{"name":"unreal-topdown","is_active":true}'
+curl -s -X POST $API/v1/app/unreal-topdown/version -H "$AUTH" -H 'content-type: application/json' -d '{
+  "name":"'$TAG'","is_active":true,"docker_repository":"registry.edgegap.com","registry_profile":"Edgegap",
+  "docker_image":"<registry project>/unreal-topdown","docker_tag":"'$TAG'","req_cpu":1024,"req_memory":2048,"max_duration":60,
+  "ports":[{"port":7777,"protocol":"UDP","to_check":true,"name":"gameport"}]}'
+
+# Matchmaker: matchmaker-config.json with the app version on the profile, then start it and read its URL and token.
+CONFIG=$(jq --arg v "$TAG" 'del(.version)|.profiles|=map_values(.application.name="unreal-topdown"|.application.version=$v)' matchmaker-config.json)
+curl -s -X POST $API/v3/managed-services/matchmaking/instances -H "$AUTH" -H 'content-type: application/json' \
+  -d "$(jq -n --argjson c "$CONFIG" '{name:"unreal-topdown",config:$c,tier:"free",location:null,service_version:"3.3.3"}')"   # returns id
+curl -s -X POST $API/v3/managed-services/matchmaking/instances/<id>/start -H "$AUTH"
+curl -s $API/v3/managed-services/matchmaking/instances/<id>/access -H "$AUTH"   # url + token once it runs
+```
+
+</details>
+
+You can also do these steps in the [dashboard](https://app.edgegap.com): an app and version with the values above, then Matchmaker → Create with `matchmaker-config.json`.
 
 ## EOS Voice chat (optional)
 
@@ -107,7 +160,7 @@ The server uses the Web API over HTTPS rather than the EOS SDK because the EOS S
    bEnabled=True
    ```
 
-4. Give the server the trusted server's credentials. On Edgegap, add these environment variables to your app version, and mark the secret as hidden:
+4. Give the server the trusted server's credentials. On Edgegap, these environment variables go on your app version: export them before you run `scripts/edgegap-setup` (it stores the secret as hidden), or add them to the version in the dashboard and mark the secret as hidden:
 
    | Variable | Value |
    |---|---|

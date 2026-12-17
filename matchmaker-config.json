@@ -1,10 +1,10 @@
 {
-  "version": "3.3.2",
+  "version": "3.3.3",
   "inspect": true,
   "max_deployment_retry_count": 3,
   "profiles": {
     "casual": {
-      "ticket_expiration_period": "20s",
+      "ticket_expiration_period": "30s",
       "ticket_removal_period": "1m",
       "group_inactivity_removal_period": "5m",
       "application": {
